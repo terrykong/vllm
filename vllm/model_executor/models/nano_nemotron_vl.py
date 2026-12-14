@@ -1045,14 +1045,21 @@ class NemotronH_Nano_VL_V2(
                 self.vision_model = self.get_vit_model_from_radio_config(
                     config, quant_config, prefix=maybe_prefix(prefix, "vision_model")
                 )
+                # Kept in FP32, as in the Megatron and HF models; checkpoint
+                # BF16 values load into it.
                 self.vision_final_layernorm = (
                     nn.LayerNorm(
                         vit_hidden_size,
                         eps=getattr(vision_config, "layer_norm_eps", 1e-6),
+                        dtype=torch.float32,
                     )
                     if _has_vision_final_layernorm(config)
                     else None
                 )
+                # Applied only once the checkpoint has set every parameter;
+                # a default-initialized LayerNorm would change the features.
+                self._loaded_vision_final_layernorm_params: set[str] = set()
+                self._vision_final_layernorm_enabled = False
 
                 mlp1_input_size = (
                     vit_hidden_size * int(round(1 / self.downsample_ratio)) ** 2
@@ -1170,15 +1177,22 @@ class NemotronH_Nano_VL_V2(
         h, w = (int(x) for x in size)
         return cvcuda_bicubic_resize(frames, (h, w), self.input_norm.weight.device)
 
+    def _apply_vision_final_layernorm(self, vit_embeds: torch.Tensor) -> torch.Tensor:
+        """Run the final vision LayerNorm in FP32, before the BF16 cast, as the
+        Megatron and HF models do. Skipped until its weights are loaded."""
+        if not self._vision_final_layernorm_enabled:
+            return vit_embeds
+        assert self.vision_final_layernorm is not None
+        return self.vision_final_layernorm(vit_embeds.float()).to(vit_embeds.dtype)
+
     def extract_feature_dynamic(
         self, pixel_values: torch.Tensor, imgs_sizes: list[tuple[int, int]]
     ):
         """Dynamic resolution extract_feature for images."""
         pixel_values = self._normalize_pixel_values(pixel_values)
         _, vit_embeds = self.vision_model(pixel_values, imgs_sizes=imgs_sizes)
+        vit_embeds = self._apply_vision_final_layernorm(vit_embeds)
         vit_embeds = vit_embeds.to(dtype=torch.bfloat16)
-        if self.vision_final_layernorm is not None:
-            vit_embeds = self.vision_final_layernorm(vit_embeds)
         vit_embeds = self.pixel_shuffle_dynamic_res(vit_embeds, imgs_sizes=imgs_sizes)
         vit_embeds = self.mlp1(vit_embeds)
         return vit_embeds
@@ -1211,9 +1225,8 @@ class NemotronH_Nano_VL_V2(
                 _, vit_embeds = self.vision_model(chunk, num_frames=chunk.shape[0])
             else:
                 _, vit_embeds = self.vision_model(chunk)
+            vit_embeds = self._apply_vision_final_layernorm(vit_embeds)
             vit_embeds = vit_embeds.to(dtype=torch.bfloat16)
-            if self.vision_final_layernorm is not None:
-                vit_embeds = self.vision_final_layernorm(vit_embeds)
             vit_embeds = vit_embeds.reshape(
                 vit_embeds.shape[0], H_patches, W_patches, -1
             )
@@ -1738,10 +1751,16 @@ class NemotronH_Nano_VL_V2(
         def is_sound_weights(name: str) -> bool:
             return name.startswith("sound")
 
-        vision_norm_prefix = "vision_projector.vision_final_layernorm."
-
-        def is_vision_norm_weights(name: str) -> bool:
-            return name.startswith(vision_norm_prefix)
+        def get_vision_norm_param_name(name: str) -> str | None:
+            # Checkpoints name the layer under `vision_projector.`; vLLM's own
+            # module path has no prefix.
+            for prefix in (
+                "vision_projector.vision_final_layernorm.",
+                "vision_final_layernorm.",
+            ):
+                if name.startswith(prefix):
+                    return name.removeprefix(prefix)
+            return None
 
         # LLM weights (the bulk of the model) are streamed lazily through a
         # generator so each tensor is copied into its parameter before the
@@ -1776,15 +1795,27 @@ class NemotronH_Nano_VL_V2(
                         continue
                     assert self.sound_encoder is not None
                     sound_weights.append((name, w.detach().clone()))
-                elif is_vision_norm_weights(name):
+                elif (param_name := get_vision_norm_param_name(name)) is not None:
                     if not load_multimodal_weights:
                         continue
-                    param_name = name.removeprefix(vision_norm_prefix)
-                    assert param_name in vision_norm_params, (
-                        f"Unexpected vision LayerNorm weight: {name}"
+                    if self.vision_final_layernorm is None:
+                        raise ValueError(
+                            f"Checkpoint has final vision LayerNorm weight {name}, "
+                            "but the model config does not enable the layer"
+                        )
+                    if param_name not in vision_norm_params:
+                        raise ValueError(f"Unexpected vision LayerNorm weight: {name}")
+                    param = vision_norm_params[param_name]
+                    weight_loader = getattr(
+                        param, "weight_loader", default_weight_loader
                     )
                     with torch.no_grad():
-                        default_weight_loader(vision_norm_params[param_name], w)
+                        weight_loader(param, w)
+                    # Weights can arrive over several calls when streamed.
+                    loaded = self._loaded_vision_final_layernorm_params
+                    loaded.add(param_name)
+                    if loaded >= vision_norm_params.keys():
+                        self._vision_final_layernorm_enabled = True
 
         # Fully drain the generator so every mm tensor is buffered, even if
         # the LLM loader stops iterating early.
