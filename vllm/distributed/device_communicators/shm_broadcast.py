@@ -38,6 +38,7 @@ from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.utils.cpu_resource_utils import check_cgroup_memory_available
 from vllm.utils.network_utils import (
+    bind_zmq_socket_to_open_port,
     get_ip,
     get_open_zmq_inproc_path,
     get_open_zmq_ipc_path,
@@ -573,9 +574,9 @@ class MessageQueue:
                 self.remote_socket.setsockopt(IPV6, 1)
                 remote_addr_ipv6 = True
                 connect_ip = f"[{connect_ip}]"
-            self.remote_socket.bind(f"tcp://{connect_ip}:0")
-            last_endpoint = self.remote_socket.getsockopt(zmq.LAST_ENDPOINT)
-            remote_subscribe_port = last_endpoint.decode().rsplit(":", 1)[1]
+            remote_subscribe_port = bind_zmq_socket_to_open_port(
+                self.remote_socket, connect_ip
+            )
             remote_subscribe_addr = f"tcp://{connect_ip}:{remote_subscribe_port}"
         else:
             remote_subscribe_addr = None

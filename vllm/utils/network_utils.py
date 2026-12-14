@@ -225,6 +225,40 @@ def _get_open_port(
             return s.getsockname()[1]
 
 
+def bind_zmq_socket_to_open_port(
+    sock: zmq.Socket, host: str, max_attempts: int = 64
+) -> int:
+    """Bind `sock` to a TCP port on `host` and return the port.
+
+    Without VLLM_PORT, the OS picks the port. With VLLM_PORT, the port comes
+    from the VLLM_PORT range. A port that was free when probed can be taken
+    before the bind by a process starting at the same time, so on
+    EADDRINUSE, move on to the next free port.
+    """
+    if envs.VLLM_PORT is None:
+        sock.bind(f"tcp://{host}:0")
+        last_endpoint = sock.getsockopt(zmq.LAST_ENDPOINT)
+        return int(last_endpoint.decode().rsplit(":", 1)[1])
+
+    reserved_port_range = _get_reserved_port_range()
+    port = get_open_port()
+    for _ in range(max_attempts - 1):
+        try:
+            sock.bind(f"tcp://{host}:{port}")
+            return port
+        except zmq.ZMQError as e:
+            if e.errno != zmq.EADDRINUSE:
+                raise
+            logger.info("Port %d was taken before bind; trying the next one.", port)
+        port = _get_open_port(start_port=port + 1, max_attempts=1000)
+        if port in reserved_port_range:
+            port = _get_open_port(
+                start_port=reserved_port_range.stop, max_attempts=1000
+            )
+    sock.bind(f"tcp://{host}:{port}")
+    return port
+
+
 def find_process_using_port(port: int) -> psutil.Process | None:
     # TODO: We can not check for running processes with network
     # port on macOS. Therefore, we can not have a full graceful shutdown

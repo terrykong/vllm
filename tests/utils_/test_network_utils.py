@@ -8,6 +8,7 @@ import zmq
 
 from vllm.utils import network_utils
 from vllm.utils.network_utils import (
+    bind_zmq_socket_to_open_port,
     get_file_store_init_method,
     get_open_port,
     get_open_ports_list,
@@ -139,6 +140,33 @@ def test_get_open_port_ephemeral_skips_reserved_range(
             ),
         )
         assert _call_with_timeout(get_open_port) == base + 10
+
+
+def test_bind_zmq_socket_to_open_port_skips_port_taken_after_probe(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A peer can take the probed port before the bind. The bind must move on
+    to the next free port in the VLLM_PORT range instead of failing."""
+    base = 42423
+    ctx = zmq.Context()
+    peer = ctx.socket(zmq.XPUB)
+    sock = ctx.socket(zmq.XPUB)
+    try:
+        peer.bind(f"tcp://127.0.0.1:{base}")
+        with monkeypatch.context() as m:
+            m.setenv("VLLM_PORT", str(base))
+            m.delenv("VLLM_DP_MASTER_PORT", raising=False)
+            # The probe ran before the peer bound, so it returned the same port.
+            m.setattr(network_utils, "get_open_port", lambda: base)
+            port = _call_with_timeout(
+                lambda: bind_zmq_socket_to_open_port(sock, "127.0.0.1")
+            )
+        assert port > base
+        assert sock.getsockopt(zmq.LAST_ENDPOINT).decode().endswith(f":{port}")
+    finally:
+        sock.close(linger=0)
+        peer.close(linger=0)
+        ctx.term()
 
 
 def test_get_open_port_ephemeral_without_dp_master_port(
