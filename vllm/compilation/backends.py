@@ -38,6 +38,7 @@ from .caching import (
     VllmSerializableFunction,
     compute_env_and_config_hashes,
     get_code_factors,
+    rank_cache_dir_name,
     read_code_files,
 )
 from .compiler_interface import (
@@ -140,14 +141,14 @@ class CompilerManager:
         """Initialize the cache directory for the compiler.
 
         The organization of the cache directory is as follows:
-        cache_dir=/path/to/hash_str/rank_i_j/prefix/
+        cache_dir=/path/to/hash_str/rank_i_j[_devK]/prefix/
         inside cache_dir, there will be:
         - vllm_compile_cache.py
         - computation_graph.py
         - transformed_code.py
 
         for multiple prefixes, they can share the same
-        base cache dir of /path/to/hash_str/rank_i_j/ ,
+        base cache dir of /path/to/hash_str/rank_i_j[_devK]/ ,
         to store some common compilation artifacts.
         """
         self.disable_cache = disable_cache
@@ -1050,9 +1051,9 @@ class VllmBackend:
         cache_dir = self.compilation_config.cache_dir
         os.makedirs(cache_dir, exist_ok=True)
         self.compilation_config.cache_dir = cache_dir
-        rank = vllm_config.parallel_config.rank
-        dp_rank = vllm_config.parallel_config.data_parallel_index
-        local_cache_dir = os.path.join(cache_dir, f"rank_{rank}_{dp_rank}", self.prefix)
+        local_cache_dir = os.path.join(
+            cache_dir, rank_cache_dir_name(vllm_config), self.prefix
+        )
         os.makedirs(local_cache_dir, exist_ok=True)
         self.compilation_config.local_cache_dir = local_cache_dir
 

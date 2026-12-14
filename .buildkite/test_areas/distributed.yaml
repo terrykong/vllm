@@ -220,6 +220,7 @@ steps:
   - pytest -v -s tests/entrypoints/unit_tests/llm/test_collective_rpc.py
   - pytest -v -s tests/compile/test_wrapper.py
   - pytest -v -s tests/compile/test_aot_compile.py::test_load_on_another_device
+  - pytest -v -s tests/compile/test_aot_compile.py::test_each_device_compiles_its_own_cache
   mirror:
     amd:
       automatic_shard: true
