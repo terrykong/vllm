@@ -1059,8 +1059,10 @@ def _vision_norm_model(use_layernorm=True):
     model.input_norm = None
     model.mlp1 = torch.nn.Identity()
     model.vision_final_layernorm = (
-        torch.nn.LayerNorm(4, eps=1e-6, dtype=torch.bfloat16) if use_layernorm else None
+        torch.nn.LayerNorm(4, eps=1e-6, dtype=torch.float32) if use_layernorm else None
     )
+    model._loaded_vision_final_layernorm_params = set()
+    model._vision_final_layernorm_enabled = False
     model.patch_size = 2
     model.downsample_ratio = 0.5
     model.ps_version = "v2"
@@ -1068,38 +1070,83 @@ def _vision_norm_model(use_layernorm=True):
     return model
 
 
+def _extract(model, mode, features):
+    vision_model = model.vision_model
+    model.vision_model = lambda *args, **kwargs: (None, features)
+    pixels = torch.zeros(2 if mode == "video" else 1, 3, 4, 4)
+    try:
+        if mode == "dynamic":
+            return model.extract_feature_dynamic(pixels, imgs_sizes=[(4, 4)])
+        return model.extract_feature(pixels, num_frames=2 if mode == "video" else None)
+    finally:
+        model.vision_model = vision_model
+
+
+def _shuffled(model, features):
+    features = features.to(torch.bfloat16)
+    return model.pixel_shuffle(features.reshape(1, 2, 2, 4)).reshape(1, 1, 16)
+
+
 @pytest.mark.parametrize("mode", ["image", "dynamic", "video"])
 @pytest.mark.parametrize("use_layernorm", [True, False])
+@pytest.mark.parametrize(
+    "prefix", ["vision_projector.vision_final_layernorm.", "vision_final_layernorm."]
+)
 def test_vision_layernorm_is_loaded_and_applied_before_pixel_shuffle(
-    mode, use_layernorm
+    mode, use_layernorm, prefix
 ):
     model = _vision_norm_model(use_layernorm)
     weight = torch.tensor([2.0, 3.0, 4.0, 5.0], dtype=torch.bfloat16)
     bias = torch.tensor([0.5, -0.5, 1.0, -1.0], dtype=torch.bfloat16)
     model.load_weights(
-        [
-            ("vision_projector.vision_final_layernorm.weight", weight),
-            ("vision_projector.vision_final_layernorm.bias", bias),
-        ]
-        if use_layernorm
-        else []
+        [(f"{prefix}weight", weight), (f"{prefix}bias", bias)] if use_layernorm else []
     )
-    features = torch.arange(16, dtype=torch.bfloat16).reshape(1, 4, 4)
+    # FP32 vision features, as from a tower that keeps FP32 activations.
+    features = torch.randn(1, 4, 4, generator=torch.Generator().manual_seed(0)) * 50
+    # The LayerNorm runs in FP32 before the BF16 cast, as in the HF model.
     expected = (
-        torch.nn.functional.layer_norm(features, (4,), weight, bias, eps=1e-6)
+        torch.nn.functional.layer_norm(
+            features, (4,), weight.float(), bias.float(), eps=1e-6
+        )
         if use_layernorm
         else features
     )
-    expected = model.pixel_shuffle(expected.reshape(1, 2, 2, 4)).reshape(1, 1, 16)
-    model.vision_model = lambda *args, **kwargs: (None, features)
-    pixels = torch.zeros(2 if mode == "video" else 1, 3, 4, 4)
-    if mode == "dynamic":
-        output = model.extract_feature_dynamic(pixels, imgs_sizes=[(4, 4)])
-    else:
-        output = model.extract_feature(
-            pixels, num_frames=2 if mode == "video" else None
+    output = _extract(model, mode, features)
+    torch.testing.assert_close(output, _shuffled(model, expected), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("mode", ["image", "dynamic", "video"])
+def test_vision_layernorm_is_skipped_until_all_weights_load(mode):
+    model = _vision_norm_model(use_layernorm=True)
+    features = torch.arange(16, dtype=torch.float32).reshape(1, 4, 4)
+    model.load_weights([])
+    torch.testing.assert_close(
+        _extract(model, mode, features), _shuffled(model, features)
+    )
+    # Streamed weights can arrive in separate calls.
+    model.load_weights(
+        [("vision_projector.vision_final_layernorm.weight", torch.full((4,), 2.0))]
+    )
+    torch.testing.assert_close(
+        _extract(model, mode, features), _shuffled(model, features)
+    )
+    model.load_weights(
+        [("vision_projector.vision_final_layernorm.bias", torch.zeros(4))]
+    )
+    expected = torch.nn.functional.layer_norm(
+        features, (4,), torch.full((4,), 2.0), torch.zeros(4), eps=1e-6
+    )
+    torch.testing.assert_close(
+        _extract(model, mode, features), _shuffled(model, expected)
+    )
+
+
+def test_vision_layernorm_weights_without_the_layer_raise():
+    model = _vision_norm_model(use_layernorm=False)
+    with pytest.raises(ValueError, match="does not enable the layer"):
+        model.load_weights(
+            [("vision_projector.vision_final_layernorm.weight", torch.ones(4))]
         )
-    torch.testing.assert_close(output, expected)
 
 
 @pytest.mark.parametrize(
