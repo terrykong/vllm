@@ -47,6 +47,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import MMEncoderAttention
 from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.intern_vit import InternMLP
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 from vllm.model_executor.models.vision import is_vit_use_data_parallel
@@ -681,6 +682,8 @@ class RadioModel(nn.Module):
         self.register_buffer(
             "summary_idxs", torch.tensor(config.summary_idxs, dtype=torch.long)
         )
+        # LayerScale gains set by any `load_weights` call so far.
+        self._loaded_layer_scales: set[str] = set()
 
     def forward(
         self,
@@ -748,7 +751,34 @@ class RadioModel(nn.Module):
                 "legacy 'radio_model.*' or native 'embeddings.*'/'encoder.*' "
                 "keys."
             )
+        loaded |= self._fill_missing_layer_scales(loaded)
         return loaded
+
+    def _fill_missing_layer_scales(self, loaded: set[str]) -> set[str]:
+        """Set each LayerScale gain no checkpoint has supplied to
+        `config.layerscale_value`.
+
+        Some RADIO checkpoints fold LayerScale into the weights and ship no
+        `layer_scale{1,2}.lambda1` tensors. A normal load keeps the value set in
+        `__init__`, but `load_format=dummy` overwrites it with random values, so
+        a later `load_weights` (e.g. an RL weight update) would leave noise
+        there. `load_weights` may run several times with parts of the
+        checkpoint, so a gain that any earlier call loaded is never reset."""
+        ever_loaded = self._loaded_layer_scales
+        suffixes = (".layer_scale1.lambda1", ".layer_scale2.lambda1")
+        ever_loaded.update(name for name in loaded if name.endswith(suffixes))
+        filled: set[str] = set()
+        for name, param in self.named_parameters():
+            if not name.endswith(suffixes) or name in ever_loaded or param.is_meta:
+                continue
+            weight_loader = getattr(param, "weight_loader", default_weight_loader)
+            with torch.no_grad():
+                weight_loader(
+                    param, torch.full_like(param, self.config.layerscale_value)
+                )
+            ever_loaded.add(name)
+            filled.add(name)
+        return filled
 
     def _extract_final(
         self, y: torch.Tensor, imgs_sizes: list[tuple[int, int]] | None = None

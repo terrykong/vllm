@@ -302,3 +302,40 @@ def test_native_format_from_transformers(default_vllm_config, dist_init):
         else:
             continue
         assert torch.equal(param, ref), f"value mismatch after native load: {name}"
+
+
+def test_missing_layer_scales_filled(default_vllm_config, dist_init):
+    # Checkpoints with LayerScale folded into the weights ship no
+    # ``layer_scale{1,2}.lambda1``. After a dummy (random) init, loading such a
+    # checkpoint must set those gains to ``layerscale_value``, not keep noise.
+    config = radio_config_from_args({"model": "vit_small_patch16_224"})
+    model = RadioModel(config, num_hidden_layers_override=2)
+    with torch.no_grad():
+        for param in model.parameters():
+            param.normal_()
+
+    suffixes = (".layer_scale1.lambda1", ".layer_scale2.lambda1")
+    weights = {
+        name: weight
+        for name, weight in _native_state_dict_from_model(model).items()
+        if not name.endswith(suffixes)
+    }
+    loaded = model.load_weights(weights)
+
+    params = dict(model.named_parameters())
+    layer_scales = [name for name in params if name.endswith(suffixes)]
+    assert layer_scales
+    for name in layer_scales:
+        assert name in loaded
+        assert torch.all(params[name] == config.layerscale_value), name
+
+    # A gain a checkpoint supplied is kept, both in that call and in later
+    # calls (an RL weight update may call ``load_weights`` once per batch).
+    model = RadioModel(config, num_hidden_layers_override=2)
+    params = dict(model.named_parameters())
+    supplied, *others = layer_scales
+    model.load_weights({supplied: torch.full_like(params[supplied], 0.5)})
+    model.load_weights({})
+    assert torch.all(params[supplied] == 0.5)
+    for name in others:
+        assert torch.all(params[name] == config.layerscale_value), name
