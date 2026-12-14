@@ -23,6 +23,7 @@ from vllm.compilation.backends import VllmBackend
 from vllm.compilation.caching import (
     StandaloneCompiledArtifacts,
     VllmSerializableFunction,
+    rank_cache_dir_name,
 )
 from vllm.compilation.counter import compilation_counter
 from vllm.compilation.decorators import support_torch_compile
@@ -191,6 +192,28 @@ def test_save_and_load(monkeypatch: pytest.MonkeyPatch):
                 "Expected was_aot_compile_fn_loaded_from_disk to be True"
             )
             assert torch.allclose(ret, expected)
+
+
+@pytest.mark.skipif(current_platform.device_count() < 2, reason="requires 2 GPUs")
+def test_each_device_compiles_its_own_cache(
+    monkeypatch: pytest.MonkeyPatch, vllm_tmp_cache: Path
+):
+    # Without VLLM_COMPILE_ON_ONE_RANK the generated code names its device, so
+    # the same rank on another device must compile, not load device 0's code.
+    monkeypatch.setenv("VLLM_USE_AOT_COMPILE", "1")
+    monkeypatch.setenv("VLLM_COMPILE_ON_ONE_RANK", "0")
+    disable_envs_cache()
+    for device_index in (0, 1):
+        x = torch.randn(10, 10, device=f"cuda:{device_index}")
+        vllm_config = make_vllm_config()
+        with (
+            torch.accelerator.device_index(device_index),
+            use_vllm_config(vllm_config),
+            compilation_counter.expect(num_aot_compiles=1, num_aot_artifacts_loaded=0),
+        ):
+            out = CompiledMod(vllm_config=vllm_config)(x)
+            assert rank_cache_dir_name(vllm_config) == f"rank_0_0_dev{device_index}"
+        torch.testing.assert_close(out, reference_fn(x))
 
 
 @pytest.mark.skipif(

@@ -24,6 +24,7 @@ from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.utils import hash_factors
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.utils.torch_utils import is_torch_equal_or_newer
 
 try:
     from torch._dynamo.aot_compile import SerializableCallable
@@ -581,6 +582,24 @@ def reconstruct_serializable_fn_from_mega_artifact(
         vllm_backend=None,
     )
     return fn
+
+
+def rank_cache_dir_name(vllm_config: VllmConfig) -> str:
+    """Name of this rank's folder inside a compile cache.
+
+    The generated code names its device (e.g. ``cuda:1``) unless
+    VLLM_COMPILE_ON_ONE_RANK is active, and the cache key leaves out device
+    placement, so the folder name carries the device index.
+    """
+    rank = vllm_config.parallel_config.rank
+    dp_rank = vllm_config.parallel_config.data_parallel_index
+    name = f"rank_{rank}_{dp_rank}"
+    compile_on_one_rank = envs.VLLM_COMPILE_ON_ONE_RANK and is_torch_equal_or_newer(
+        "2.14.0.dev"
+    )
+    if torch.accelerator.is_available() and not compile_on_one_rank:
+        name += f"_dev{torch.accelerator.current_device_index()}"
+    return name
 
 
 def aot_compile_hash_factors(vllm_config: VllmConfig) -> list[str]:
